@@ -1,0 +1,13 @@
+# Render Blueprint — deploy at https://render.com → New → Blueprint → pick this repo
+services:
+  - type: web
+    name: 9-lyfe-music
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.0
+      - key: SECRET_KEY
+        generateValue: true
