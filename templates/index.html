@@ -542,7 +542,7 @@ async function renderDiscover() {
         <div class="hs"><b>${fmt(p.creators || 0)}</b><span>Creators</span></div>
         <div class="hs"><b>${fmt(p.tracks || 0)}</b><span>Tracks live</span></div>
         <div class="hs"><b>${fmt(p.plays || 0)}</b><span>Plays</span></div>
-        <div class="hs"><b>${money(p.creator_revenue_cents || 0)}</b><span>Paid to creators</span></div>
+        <div class="hs"><b>${money(p.creator_revenue_cents || 0)}</b><span>Creator sales</span></div>
       </div>
     </section>
     <div id="heroAdSlot">${heroAd ? adCardHTML(heroAd) + `<div style="height:22px"></div>` : ""}</div>
@@ -663,7 +663,7 @@ async function renderStudio() {
       <div class="stat-grid">
         <div class="stat-card"><div class="si2">▶️</div><div class="sv">${fmt(s.plays)}</div><div class="sl">Total plays</div></div>
         <div class="stat-card"><div class="si2">👥</div><div class="sv">${fmt(s.followers)}</div><div class="sl">Followers</div></div>
-        <div class="stat-card"><div class="si2">💰</div><div class="sv">${money(s.revenue_cents)}</div><div class="sl">Revenue earned</div></div>
+        <div class="stat-card"><div class="si2">💰</div><div class="sv">${money(s.net_payout_cents ?? s.revenue_cents)}</div><div class="sl">Net payout to you (${s.fee_percent ?? 10}% fee)</div></div>
         <div class="stat-card"><div class="si2">🧾</div><div class="sv">${fmt(s.sales)}</div><div class="sl">Items sold</div></div>
         <div class="stat-card"><div class="si2">♥️</div><div class="sv">${fmt(s.likes)}</div><div class="sl">Likes received</div></div>
         <div class="stat-card"><div class="si2">🎵</div><div class="sv">${s.track_count}</div><div class="sl">Tracks live</div></div>
@@ -680,11 +680,11 @@ async function renderStudio() {
         </div>
         <div>
           <div class="table-card" style="padding:18px;margin-bottom:18px"><h3 style="font-size:15px;margin-bottom:4px">💰 Revenue — last 7 days</h3>
-            <div style="color:var(--muted);font-size:12.5px">Gross sales from your tracks & merch</div>
+            <div style="color:var(--muted);font-size:12.5px">Net to you after the ${s.fee_percent ?? 10}% platform fee · ${money(s.gross_sales_cents || 0)} gross all-time</div>
             <div class="chart">${d.revenue_by_day.map(x => `<div class="bar-wrap"><div class="bar" style="height:${Math.max(3, Math.round(100 * x.cents / maxDay))}%" title="${money(x.cents)}"></div><span class="bl">${x.label}</span></div>`).join("")}</div>
           </div>
           <div class="table-card" style="padding:18px"><h3 style="font-size:15px;margin-bottom:8px">🧾 Recent sales</h3>
-            ${d.recent_sales.length ? d.recent_sales.map(r => `<div style="display:flex;justify-content:space-between;padding:9px 0;border-bottom:1px solid var(--line);font-size:13.5px"><span>${r.item_type === "track" ? "🎵" : "🛍️"} <b>${esc(r.buyer_name)}</b><br><span style="color:var(--faint);font-size:11.5px">${esc((r.order_at||"").slice(0,10))}</span></span><b style="color:var(--lime)">+${money(r.price_cents)}</b></div>`).join("")
+            ${d.recent_sales.length ? d.recent_sales.map(r => `<div style="display:flex;justify-content:space-between;padding:9px 0;border-bottom:1px solid var(--line);font-size:13.5px"><span>${r.item_type === "track" ? "🎵" : "🛍️"} <b>${esc(r.buyer_name)}</b><br><span style="color:var(--faint);font-size:11.5px">${esc((r.order_at||"").slice(0,10))}</span></span><b style="color:var(--lime)" title="You receive this (sale ${money(r.price_cents)} − ${money(r.platform_fee_cents || 0)} fee)">+${money(r.artist_net_cents ?? r.price_cents)}</b></div>`).join("")
               : `<p style="color:var(--muted);font-size:13.5px;line-height:1.6">No sales yet. Share your profile link, price a track or two, and keep an eye here — this updates live with every checkout.</p>`}
           </div>
         </div>
@@ -917,6 +917,12 @@ async function checkout() {
   if (!state.user) { closeCart(); openAuth("login"); return; }
   try {
     const r = await api("/api/orders", {method:"POST", body:{items: state.cart.map(c => ({type:c.type, id:c.id}))}});
+    if (r.checkout_url) {
+      toast("Redirecting to secure Stripe checkout…");
+      closeCart();
+      window.location.href = r.checkout_url;
+      return;
+    }
     state.cart = []; saveCart(); closeCart();
     toast(r.message || "Purchase complete!");
     await loadAll(); go("library");
@@ -1011,7 +1017,7 @@ function openTrackModal(id) {
       <div class="upload-row"><input id="tf-cover" value="${esc(t?.cover_url || "")}" placeholder="Leave blank — we'll generate artwork from the title">
       <label class="file-btn">⬆ Image<input type="file" accept="image/*" style="display:none" onchange="uploadFile(this,'tf-cover')"></label></div></div>
     <div class="frow-2">
-      <div class="frow"><label>Price ($ — 0 = free)</label><input id="tf-price" type="number" min="0" step="0.01" value="${t ? (t.price_cents/100).toFixed(2) : "0.00"}"></div>
+      <div class="frow"><label>Price ($ — 0 = free)</label><input id="tf-price" type="number" min="0" step="0.01" value="${t ? (t.price_cents/100).toFixed(2) : "0.00"}"><div class="hint">Artists keep 90% of every sale — the 10% 9 Lyfe fee comes out of the sale price, never added on top for fans.</div></div>
       <div class="frow"><label>&nbsp;</label><label class="check-row" style="margin:8px 0 0"><input type="checkbox" id="tf-explicit" ${t && t.explicit ? "checked" : ""}> Explicit lyrics</label></div>
     </div>
     <div style="display:flex;gap:10px">
@@ -1179,6 +1185,15 @@ async function doDelete() {
 /* ============================== boot ============================== */
 (async function boot() {
   renderTop(); renderNav();
+  const qp = new URLSearchParams(location.search);
+  if (qp.get("payment") === "success") {
+    toast("Payment received 🎉 Your tracks are in your Library.");
+    history.replaceState({}, "", location.pathname);
+    setTimeout(() => go("library"), 600);
+  } else if (qp.get("payment") === "cancelled") {
+    toast("Checkout cancelled — your cart is untouched.", true);
+    history.replaceState({}, "", location.pathname);
+  }
   try { const me = await api("/api/auth/me"); state.user = me.user; if (me.user) renderTop(); } catch(e) {}
   await loadAll();
   renderDiscover(); renderNav();

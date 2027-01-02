@@ -71,6 +71,17 @@ clicks, status).
    and self-serve advertiser billing. The `/api/platform` endpoint already
    tracks the traction metrics (users, plays, impressions) advertisers buy.
 
+## Payments & the artist split
+
+Checkout runs in **demo mode** until Stripe keys are set, then switches to
+Stripe-hosted Checkout automatically (`STRIPE_SECRET_KEY`,
+`STRIPE_PUBLISHABLE_KEY`, `STRIPE_WEBHOOK_SECRET` env vars — see
+`MONETIZATION.md`). Every sale snapshots an artist-first split into the
+payout ledger: **artists keep 90%**, the platform's configurable fee
+(`PLATFORM_FEE_PERCENT`, default 10) is deducted from the sale price, and
+the Studio shows gross / fee / net per creator (`/api/payouts/me`).
+Ownership and merch stock apply only when Stripe's webhook confirms payment.
+
 ## Scaling path
 
 - **Now:** one Flask process + SQLite + local uploads — runs anywhere for $0.

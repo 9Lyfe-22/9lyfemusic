@@ -32,6 +32,11 @@ from functools import wraps
 from flask import Flask, jsonify, request, session, render_template, send_from_directory
 from werkzeug.utils import secure_filename
 
+try:
+    import stripe
+except Exception:  # payments fall back to demo mode without the library/key
+    stripe = None
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE, "data", "9lyfe.db")
 UPLOAD_DIR = os.path.join(BASE, "uploads")
@@ -55,6 +60,29 @@ def allow_preview_framing(response):
 
 ALLOWED_AUDIO = {".mp3", ".wav", ".ogg", ".m4a", ".flac"}
 ALLOWED_IMG = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"}
+
+
+# ---------------------------------------------------------------- payments config
+# Artist-first split: the creator keeps (100 - fee)% of every sale by default.
+# The fee is env-configurable so it can be lowered for top creators later
+# without a code change. See MONETIZATION.md.
+def platform_fee_percent():
+    try:
+        return min(90.0, max(0.0, float(os.environ.get("PLATFORM_FEE_PERCENT", "10"))))
+    except Exception:
+        return 10.0
+
+
+def fee_cents(price_cents):
+    return min(price_cents, max(0, int(round(price_cents * platform_fee_percent() / 100))))
+
+
+def stripe_key():
+    return os.environ.get("STRIPE_SECRET_KEY", "")
+
+
+def payments_live():
+    return bool(stripe is not None and stripe_key())
 
 
 # --------------------------------------------------------------------------- db
@@ -89,7 +117,8 @@ CREATE TABLE IF NOT EXISTS users(
   is_creator INTEGER NOT NULL DEFAULT 0,
   bio TEXT DEFAULT '', genre TEXT DEFAULT 'All Genres', location TEXT DEFAULT '',
   website TEXT DEFAULT '', cover_url TEXT DEFAULT '', avatar_color TEXT DEFAULT '#8b5cf6',
-  emoji TEXT DEFAULT '🎵', created_at TEXT NOT NULL
+  emoji TEXT DEFAULT '🎵', created_at TEXT NOT NULL,
+  stripe_account_id TEXT DEFAULT ''        -- future Stripe Connect payouts
 );
 CREATE TABLE IF NOT EXISTS follows(
   follower_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -122,14 +151,18 @@ CREATE TABLE IF NOT EXISTS merch(
 CREATE TABLE IF NOT EXISTS orders(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   buyer_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  total_cents INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+  total_cents INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
+  payment_status TEXT NOT NULL DEFAULT 'paid',  -- paid | pending
+  stripe_session_id TEXT DEFAULT '', stripe_payment_intent TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS order_items(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
   item_type TEXT NOT NULL,               -- track | merch
   item_id INTEGER NOT NULL,
   price_cents INTEGER NOT NULL DEFAULT 0,
-  creator_id INTEGER NOT NULL DEFAULT 0);
+  creator_id INTEGER NOT NULL DEFAULT 0,
+  platform_fee_cents INTEGER NOT NULL DEFAULT 0,
+  artist_net_cents INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS ad_campaigns(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   advertiser_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -163,9 +196,29 @@ def add_user(c, email, password, name, role="fan", is_creator=0, **kw):
     return c.execute("SELECT id FROM users WHERE email=?", (email.lower(),)).fetchone()["id"]
 
 
+def migrate(c):
+    """Add payment columns to pre-existing databases (idempotent)."""
+    def add(table, col, decl):
+        cols = [r["name"] for r in c.execute(f"PRAGMA table_info({table})").fetchall()]
+        if col not in cols:
+            c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+    add("users", "stripe_account_id", "TEXT DEFAULT ''")
+    add("orders", "payment_status", "TEXT DEFAULT 'paid'")
+    add("orders", "stripe_session_id", "TEXT DEFAULT ''")
+    add("orders", "stripe_payment_intent", "TEXT DEFAULT ''")
+    add("order_items", "platform_fee_cents", "INTEGER NOT NULL DEFAULT 0")
+    add("order_items", "artist_net_cents", "INTEGER NOT NULL DEFAULT 0")
+    # Backfill the artist/platform split on historical paid sales.
+    pct = platform_fee_percent()
+    c.execute("UPDATE order_items SET platform_fee_cents=CAST(price_cents*?/100.0+0.5 AS INTEGER), "
+              "artist_net_cents=price_cents-CAST(price_cents*?/100.0+0.5 AS INTEGER) "
+              "WHERE price_cents>0 AND artist_net_cents=0", (pct, pct))
+
+
 def seed():
     c = db()
     c.executescript(SCHEMA)
+    migrate(c)
     if c.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]:
         c.close(); return
     demo = add_user(c, "demo@9lyfe.com", "demo1234", "Alex Rivera", "fan", emoji="🎧", avatar_color="#22c55e", genre="R&B")
@@ -264,8 +317,9 @@ def seed():
             else:
                 r = c.execute("SELECT price_cents,creator_id FROM merch WHERE id=?", (item_id,)).fetchone()
             if r and r["price_cents"]:
-                c.execute("INSERT INTO order_items(order_id,item_type,item_id,price_cents,creator_id) VALUES(?,?,?,?,?)",
-                          (oid, typ, item_id, r["price_cents"], r["creator_id"]))
+                _fee = fee_cents(r["price_cents"])
+                c.execute("INSERT INTO order_items(order_id,item_type,item_id,price_cents,creator_id,platform_fee_cents,artist_net_cents) VALUES(?,?,?,?,?,?,?)",
+                          (oid, typ, item_id, r["price_cents"], r["creator_id"], _fee, r["price_cents"] - _fee))
                 total += r["price_cents"]
         c.execute("UPDATE orders SET total_cents=? WHERE id=?", (total, oid))
 
@@ -326,7 +380,7 @@ def track_row(c, r):
     me = session.get("uid")
     d["liked"] = bool(me and c.execute("SELECT 1 FROM likes WHERE user_id=? AND track_id=?", (me, d["id"])).fetchone())
     d["owned"] = bool(me and d["price_cents"] == 0 or (me and c.execute(
-        "SELECT 1 FROM order_items oi JOIN orders o ON o.id=oi.order_id WHERE oi.item_type='track' AND oi.item_id=? AND o.buyer_id=?",
+        "SELECT 1 FROM order_items oi JOIN orders o ON o.id=oi.order_id WHERE oi.item_type='track' AND oi.item_id=? AND o.buyer_id=? AND o.payment_status='paid'",
         (d["id"], me)).fetchone()))
     d["explicit"] = bool(d["explicit"])
     d["is_mine"] = bool(me and me == d["creator_id"])
@@ -375,7 +429,11 @@ def ad_public(c, r):
 # --------------------------------------------------------------------------- pages / files
 @app.route("/")
 def index():
-    return render_template("index.html")
+    # Works deployed either way: templates/index.html (normal) or
+    # index.html at the repo root (if a GitHub web upload flattened it).
+    if os.path.exists(os.path.join(BASE, "templates", "index.html")):
+        return render_template("index.html")
+    return send_from_directory(BASE, "index.html")
 
 
 @app.route("/uploads/<path:filename>")
@@ -807,10 +865,28 @@ def delete_merch(mid):
 
 
 # --------------------------------------------------------------------------- orders / library / dashboard
+def fulfill_order(c, oid, payment_intent=""):
+    """Mark an order paid and apply stock changes (idempotent)."""
+    row = c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
+    if not row or row["payment_status"] == "paid":
+        return False
+    for it in c.execute("SELECT * FROM order_items WHERE order_id=?", (oid,)).fetchall():
+        if it["item_type"] == "merch":
+            c.execute("UPDATE merch SET stock=MAX(stock-1,0) WHERE id=?", (it["item_id"],))
+    c.execute("UPDATE orders SET payment_status='paid', stripe_payment_intent=CASE WHEN ?<>'' THEN ? ELSE stripe_payment_intent END WHERE id=?",
+              (payment_intent, payment_intent, oid))
+    return True
+
+
 @app.route("/api/orders", methods=["POST"])
 @login_required
 def create_order():
-    """Checkout (demo payments). Prices/stock always re-read server-side."""
+    """Checkout. Prices/stock always re-read server-side.
+
+    Live mode (STRIPE_SECRET_KEY set): creates a pending order and returns a
+    Stripe Checkout URL — stock and ownership apply only when the webhook
+    confirms payment. Demo mode (default): instant paid order, same ledger.
+    """
     b = request.get_json(force=True, silent=True) or {}
     items = b.get("items") or []
     if not items:
@@ -826,7 +902,7 @@ def create_order():
             if r["price_cents"] == 0:
                 continue
             already = c.execute("SELECT 1 FROM order_items oi JOIN orders o ON o.id=oi.order_id "
-                                "WHERE o.buyer_id=? AND oi.item_type='track' AND oi.item_id=?",
+                                "WHERE o.buyer_id=? AND oi.item_type='track' AND oi.item_id=? AND o.payment_status='paid'",
                                 (session["uid"], iid)).fetchone()
             if already:
                 continue
@@ -838,21 +914,127 @@ def create_order():
                 c.close(); return err(f"“{r['name']}” just sold out")
         else:
             continue
-        lines.append((typ, iid, r["price_cents"], r["creator_id"]))
-        total += r["price_cents"]
+        _price = r["price_cents"]
+        _fee = fee_cents(_price)
+        _label = r["title"] if typ == "track" else r["name"]
+        lines.append((typ, iid, _price, r["creator_id"], _fee, _price - _fee, _label))
+        total += _price
     if not lines:
         c.close(); return err("Nothing to buy — free tracks and items you own are skipped")
-    c.execute("INSERT INTO orders(buyer_id,total_cents,created_at) VALUES(?,?,?)", (session["uid"], total, now()))
+    live = payments_live()
+    status = "pending" if live else "paid"
+    c.execute("INSERT INTO orders(buyer_id,total_cents,created_at,payment_status) VALUES(?,?,?,?)",
+              (session["uid"], total, now(), status))
     oid = c.execute("SELECT last_insert_rowid() id").fetchone()["id"]
-    for typ, iid, price, creator in lines:
-        c.execute("INSERT INTO order_items(order_id,item_type,item_id,price_cents,creator_id) VALUES(?,?,?,?,?)",
-                  (oid, typ, iid, price, creator))
-        if typ == "merch":
-            c.execute("UPDATE merch SET stock=stock-1 WHERE id=?", (iid,))
+    for typ, iid, price, creator, fee, net, _label in lines:
+        c.execute("INSERT INTO order_items(order_id,item_type,item_id,price_cents,creator_id,platform_fee_cents,artist_net_cents) VALUES(?,?,?,?,?,?,?)",
+                  (oid, typ, iid, price, creator, fee, net))
+    if not live:
+        for typ, iid, price, creator, fee, net, _label in lines:
+            if typ == "merch":
+                c.execute("UPDATE merch SET stock=MAX(stock-1,0) WHERE id=?", (iid,))
+        c.commit()
+        order = dict(c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone())
+        c.close()
+        return jsonify({"order": order, "mode": "demo", "payment_status": "paid",
+                        "message": "Purchase complete — tracks are in your Library. (Demo mode: connect Stripe to take real cards.)"}), 201
+    # Live Stripe-hosted checkout — ownership/stock apply on webhook.
+    try:
+        stripe.api_key = stripe_key()
+        base = (os.environ.get("PUBLIC_BASE_URL") or request.url_root).rstrip("/")
+        sess = stripe.checkout.Session.create(
+            mode="payment",
+            success_url=f"{base}/?payment=success&order={oid}",
+            cancel_url=f"{base}/?payment=cancelled&order={oid}",
+            line_items=[{
+                "quantity": 1,
+                "price_data": {"currency": "usd", "unit_amount": price,
+                               "product_data": {"name": label}},
+            } for _typ, _iid, price, _creator, _fee, _net, label in lines],
+            metadata={"order_id": str(oid), "buyer_id": str(session["uid"])},
+            payment_intent_data={"metadata": {"order_id": str(oid)}},
+        )
+    except Exception:
+        c.rollback(); c.close()
+        return err("Payments are not available right now — please try again shortly", 503)
+    c.execute("UPDATE orders SET stripe_session_id=? WHERE id=?", (sess.id, oid))
     c.commit()
     order = dict(c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone())
     c.close()
-    return jsonify({"order": order, "message": "Purchase complete — tracks are in your Library."}), 201
+    return jsonify({"order": order, "mode": "live", "payment_status": "pending",
+                    "checkout_url": sess.url,
+                    "message": "Redirecting to secure Stripe checkout…"}), 201
+
+
+@app.route("/api/payments/config")
+def payments_config():
+    return jsonify({"mode": "live" if payments_live() else "demo",
+                    "fee_percent": platform_fee_percent(), "currency": "usd",
+                    "publishable_key": os.environ.get("STRIPE_PUBLISHABLE_KEY", "")})
+
+
+@app.route("/api/orders/<int:oid>/status")
+@login_required
+def order_status(oid):
+    c = db()
+    row = c.execute("SELECT * FROM orders WHERE id=? AND buyer_id=?", (oid, session["uid"])).fetchone()
+    if not row:
+        c.close(); return err("Order not found", 404)
+    # Webhooks are authoritative; polling the session is a safety net for
+    # impatient buyers (and localhost demos where webhooks can't reach).
+    if row["payment_status"] == "pending" and payments_live() and row["stripe_session_id"]:
+        try:
+            stripe.api_key = stripe_key()
+            sess = stripe.checkout.Session.retrieve(row["stripe_session_id"])
+            if sess.get("payment_status") == "paid":
+                fulfill_order(c, oid, sess.get("payment_intent") or "")
+                c.commit()
+                row = c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
+        except Exception:
+            pass
+    c.close()
+    return jsonify({"order_id": oid, "payment_status": row["payment_status"]})
+
+
+@app.route("/api/stripe/webhook", methods=["POST"])
+def stripe_webhook():
+    if not payments_live() or not os.environ.get("STRIPE_WEBHOOK_SECRET"):
+        return err("Stripe webhooks are not configured", 503)
+    payload = request.get_data(cache=True)
+    try:
+        event = stripe.Webhook.construct_event(
+            payload, request.headers.get("Stripe-Signature", ""), os.environ["STRIPE_WEBHOOK_SECRET"])
+    except Exception:
+        return err("Invalid webhook signature", 400)
+    if event.get("type") in ("checkout.session.completed", "checkout.session.async_payment_succeeded"):
+        obj = event.get("data", {}).get("object", {})
+        oid = (obj.get("metadata") or {}).get("order_id")
+        if oid:
+            c = db()
+            fulfill_order(c, int(oid), obj.get("payment_intent") or "")
+            c.commit(); c.close()
+    return jsonify({"received": True})
+
+
+@app.route("/api/payouts/me")
+@login_required
+def my_payouts():
+    """Creator payout ledger: gross sales, platform fees, net owed to artist."""
+    uid = session["uid"]
+    c = db()
+    r = c.execute("SELECT COALESCE(SUM(oi.price_cents),0) gross, COALESCE(SUM(oi.platform_fee_cents),0) fees, "
+                  "COALESCE(SUM(oi.artist_net_cents),0) net FROM order_items oi JOIN orders o ON o.id=oi.order_id "
+                  "WHERE oi.creator_id=? AND o.payment_status='paid'", (uid,)).fetchone()
+    pending = c.execute("SELECT COALESCE(SUM(oi.artist_net_cents),0) n FROM order_items oi JOIN orders o ON o.id=oi.order_id "
+                        "WHERE oi.creator_id=? AND o.payment_status='pending'", (uid,)).fetchone()["n"]
+    items = [dict(x) for x in c.execute(
+        "SELECT oi.*, o.payment_status, o.created_at AS order_at, u.name AS buyer_name FROM order_items oi "
+        "JOIN orders o ON o.id=oi.order_id JOIN users u ON u.id=o.buyer_id WHERE oi.creator_id=? ORDER BY oi.id DESC LIMIT 30",
+        (uid,)).fetchall()]
+    c.close()
+    return jsonify({"gross_cents": r["gross"], "platform_fees_cents": r["fees"], "net_payout_cents": r["net"],
+                    "pending_net_cents": pending, "fee_percent": platform_fee_percent(),
+                    "mode": "live" if payments_live() else "demo", "items": items})
 
 
 @app.route("/api/library")
@@ -861,7 +1043,7 @@ def library():
     c = db()
     orders = [dict(r) for r in c.execute("SELECT * FROM orders WHERE buyer_id=? ORDER BY id DESC", (session["uid"],)).fetchall()]
     owned = c.execute("SELECT t.* FROM tracks t JOIN order_items oi ON oi.item_type='track' AND oi.item_id=t.id "
-                      "JOIN orders o ON o.id=oi.order_id WHERE o.buyer_id=?", (session["uid"],)).fetchall()
+                      "JOIN orders o ON o.id=oi.order_id WHERE o.buyer_id=? AND o.payment_status='paid'", (session["uid"],)).fetchall()
     return jsonify({"orders": orders, "tracks": [track_row(c, r) for r in owned]})
 
 
@@ -873,22 +1055,31 @@ def dashboard():
     followers = c.execute("SELECT COUNT(*) n FROM follows WHERE following_id=?", (uid,)).fetchone()["n"]
     plays = c.execute("SELECT COALESCE(SUM(plays),0) n FROM tracks WHERE creator_id=?", (uid,)).fetchone()["n"]
     likes = c.execute("SELECT COUNT(*) n FROM likes l JOIN tracks t ON t.id=l.track_id WHERE t.creator_id=?", (uid,)).fetchone()["n"]
-    revenue = c.execute("SELECT COALESCE(SUM(price_cents),0) n FROM order_items WHERE creator_id=?", (uid,)).fetchone()["n"]
-    sales = c.execute("SELECT COUNT(*) n FROM order_items WHERE creator_id=?", (uid,)).fetchone()["n"]
+    agg = c.execute("SELECT COALESCE(SUM(oi.price_cents),0) gross, COALESCE(SUM(oi.platform_fee_cents),0) fees, "
+                    "COALESCE(SUM(oi.artist_net_cents),0) net FROM order_items oi JOIN orders o ON o.id=oi.order_id "
+                    "WHERE oi.creator_id=? AND o.payment_status='paid'", (uid,)).fetchone()
+    revenue = agg["net"]  # artist payout (after platform fee) — backwards-compatible key
+    sales = c.execute("SELECT COUNT(*) n FROM order_items oi JOIN orders o ON o.id=oi.order_id "
+                      "WHERE oi.creator_id=? AND o.payment_status='paid'", (uid,)).fetchone()["n"]
+    pending_net = c.execute("SELECT COALESCE(SUM(oi.artist_net_cents),0) n FROM order_items oi JOIN orders o ON o.id=oi.order_id "
+                            "WHERE oi.creator_id=? AND o.payment_status='pending'", (uid,)).fetchone()["n"]
     my_tracks = [track_row(c, r) for r in c.execute("SELECT * FROM tracks WHERE creator_id=? ORDER BY plays DESC", (uid,)).fetchall()]
     my_merch = [merch_row(c, r) for r in c.execute("SELECT * FROM merch WHERE creator_id=? ORDER BY created_at DESC", (uid,)).fetchall()]
     recent = [dict(r) for r in c.execute(
         "SELECT oi.*, o.buyer_id, o.created_at AS order_at, u.name AS buyer_name FROM order_items oi "
-        "JOIN orders o ON o.id=oi.order_id JOIN users u ON u.id=o.buyer_id WHERE oi.creator_id=? ORDER BY oi.id DESC LIMIT 8", (uid,)).fetchall()]
+        "JOIN orders o ON o.id=oi.order_id JOIN users u ON u.id=o.buyer_id WHERE oi.creator_id=? AND o.payment_status='paid' ORDER BY oi.id DESC LIMIT 8", (uid,)).fetchall()]
     # last-7-days revenue bars for the chart
     days = []
     for i in range(6, -1, -1):
         d = (datetime.now(timezone.utc) - timedelta(days=i)).date()
-        n = c.execute("SELECT COALESCE(SUM(oi.price_cents),0) n FROM order_items oi JOIN orders o ON o.id=oi.order_id WHERE oi.creator_id=? AND substr(o.created_at,1,10)=?", (uid, d.isoformat())).fetchone()
+        n = c.execute("SELECT COALESCE(SUM(oi.artist_net_cents),0) n FROM order_items oi JOIN orders o ON o.id=oi.order_id WHERE oi.creator_id=? AND o.payment_status='paid' AND substr(o.created_at,1,10)=?", (uid, d.isoformat())).fetchone()
         days.append({"date": d.isoformat(), "label": d.strftime("%a"), "cents": n["n"]})
     c.close()
     return jsonify({
         "stats": {"followers": followers, "plays": plays, "likes": likes, "sales": sales, "revenue_cents": revenue,
+                  "gross_sales_cents": agg["gross"], "platform_fees_cents": agg["fees"],
+                  "net_payout_cents": agg["net"], "pending_payout_cents": pending_net,
+                  "fee_percent": platform_fee_percent(),
                   "track_count": len(my_tracks), "merch_count": len(my_merch)},
         "tracks": my_tracks, "merch": my_merch, "recent_sales": recent, "revenue_by_day": days,
     })
@@ -907,7 +1098,7 @@ def platform():
         "plays": one("SELECT COALESCE(SUM(plays),0) n FROM tracks"),
         "merch": one("SELECT COUNT(*) n FROM merch"),
         "orders": one("SELECT COUNT(*) n FROM orders"),
-        "creator_revenue_cents": one("SELECT COALESCE(SUM(total_cents),0) n FROM orders"),
+        "creator_revenue_cents": one("SELECT COALESCE(SUM(total_cents),0) n FROM orders WHERE payment_status='paid'"),
         "ad_impressions": one("SELECT COALESCE(SUM(impressions),0) n FROM ad_campaigns"),
         "ad_clicks": one("SELECT COALESCE(SUM(clicks),0) n FROM ad_campaigns"),
         "active_campaigns": one("SELECT COUNT(*) n FROM ad_campaigns WHERE status='active'"),
